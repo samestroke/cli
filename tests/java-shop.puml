@@ -1,0 +1,78 @@
+@startuml
+
+package com.acme.shop.model {
+    interface Entity<ID> {
+        +id(): ID
+    }
+    interface Labelled {
+        +label(): String
+    }
+    class OnlineOrder {
+        -trackingCodes: String[]
+        +total(categories: Product.Category...): java.math.BigDecimal
+        +id(): Long
+    }
+    abstract class Order {
+        -id: Long
+        -lines: List<Line>
+        -stock: Map<Product, Integer>
+        -status: Status
+        {abstract} +total(categories: Product.Category...): java.math.BigDecimal
+    }
+    record Order$Line {
+        product: Product
+        quantity: int
+    }
+    enum Order$Status {
+        OPEN
+        PAID
+        +label(): String
+    }
+    class Product {
+        -id: Long
+        -name: String
+        #price: BigDecimal
+        ~category: Category
+        {static} +MAX_NAME: int
+        +Product(id: Long, name: String)
+        +id(): Long
+        +compareTo(other: Product): int
+    }
+    enum Product$Category {
+        FOOD
+        TOOLS
+    }
+}
+
+package com.acme.shop.service {
+    annotation Audited {
+        +value(): String
+    }
+    class OrderService {
+        -orders: Repository<Order, Long>
+        -defaultStatus: Status
+        {static} -instance: OrderService
+        ~OrderService(orders: Repository<Order, Long>)
+        +place(order: T, category: Product.Category): T
+    }
+    interface Repository<T extends Entity<ID>, ID> {
+        +find(id: ID): Optional<T>
+        +save(entity: T)
+        +count(): int
+    }
+}
+
+com.acme.shop.model.OnlineOrder --|> com.acme.shop.model.Order
+com.acme.shop.model.Order ..|> com.acme.shop.model.Entity
+com.acme.shop.model.Order --> com.acme.shop.model.Order$Line : lines
+com.acme.shop.model.Order --> com.acme.shop.model.Order$Status : status
+com.acme.shop.model.Order --> com.acme.shop.model.Product : stock
+com.acme.shop.model.Order$Line --> com.acme.shop.model.Product : product
+com.acme.shop.model.Order$Status ..|> com.acme.shop.model.Labelled
+com.acme.shop.model.Product ..|> com.acme.shop.model.Entity
+com.acme.shop.model.Product --> com.acme.shop.model.Product$Category : category
+com.acme.shop.service.OrderService --> com.acme.shop.model.Order : orders
+com.acme.shop.service.OrderService --> com.acme.shop.model.Order$Status : defaultStatus
+com.acme.shop.service.OrderService --> com.acme.shop.service.Repository : orders
+
+@enduml

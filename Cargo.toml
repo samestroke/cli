@@ -1,0 +1,32 @@
+[package]
+name = "samestroke-cli"
+version = "0.6.1"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/samestroke/cli"
+homepage = "https://samestroke.com"
+description = "Generates PlantUML class diagrams from source code"
+# Ships as release binaries and through Homebrew, not on crates.io.
+publish = false
+
+[[bin]]
+name = "samestroke"
+path = "src/main.rs"
+
+[dependencies]
+tree-sitter = "0.27.2"
+tree-sitter-java = "0.23.5"
+
+[profile.release]
+opt-level = "s"
+lto = true
+
+# The profile dist builds releases with (dist-workspace.toml).
+[profile.dist]
+inherits = "release"
+
+# Released by dist although it is not published to crates.io.
+[package.metadata.dist]
+dist = true
+# `brew install samestroke/tap/samestroke`, after the command it installs.
+formula = "samestroke"
