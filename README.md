@@ -109,10 +109,12 @@ Good to know:
   repository and the path of the file. A file that you move or rename in the repository becomes
   another diagram.
 - A file that you delete from the repository stays in your library until you delete it there.
-- The repository is named after its remote `origin`. Where that differs from one clone to another, as
-  in a fork, give the name yourself: `--repository acme/shop`.
-- `--tag v1.2` also releases the diagrams as that version; an empty tag does not. When your plan keeps a limited number of
-  versions, the oldest is deleted to make room, and the push says so.
+- The repository is named after the address of its remote `origin`. Give the name yourself where that
+  differs from one clone to another, as in a fork, or between https and SSH on Azure DevOps and
+  Bitbucket Data Center: `--repository acme/shop`.
+- `--tag v1.2` also releases the diagrams as that version; an empty tag does not.
+  When your plan keeps a limited number of versions, the oldest is deleted to make room, and the push
+  says so.
 - When a file cannot be pushed, the others still are, and the command fails at the end. It stops at
   once when no file could be, such as with a wrong token.
 - Only the diagram files are sent, with their path, the name of the repository and the commit.

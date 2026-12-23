@@ -1,12 +1,12 @@
 //! `samestroke push`: keeps the diagram files of a repository in the user's library in the Samestroke
 //! app. A diagram there is known by its repository and file, so each push updates the same one.
 
-use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use unicode_normalization::UnicodeNormalization;
 use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig};
 
@@ -164,48 +164,42 @@ struct Source {
 
 impl Source {
     fn of(path: &Path, ci: &Option<Ci>) -> Result<Source, String> {
-        // Of the directory only: a linked file is known by where the link is.
+        let named = path.file_name().ok_or("not a file")?;
         let dir = match path.parent() {
             Some(dir) if !dir.as_os_str().is_empty() => dir,
             _ => Path::new("."),
         };
-        let dir = dir.canonicalize().map_err(|e| e.to_string())?;
-        let name = as_kept(&dir, path.file_name().ok_or("not a file")?);
-        // Not asked of git, which refuses in a container where the files belong to another user.
+        // In the letter case that it is kept in, which macOS and Windows find in any. A linked file
+        // is known by where the link is.
+        let path = if path.is_symlink() {
+            dir.canonicalize().map(|dir| dir.join(named))
+        } else {
+            path.canonicalize()
+        };
+        let path = path.map_err(|e| e.to_string())?;
+        let dir = path.parent().ok_or("not a file")?;
         let top = match (dir.ancestors().find(|d| d.join(".git").exists()), ci) {
             (Some(top), _) => top.to_path_buf(),
             // Checked out without git.
             (None, Some(ci)) if dir.starts_with(&ci.top) => ci.top.clone(),
             _ => Path::new(".").canonicalize().map_err(|e| e.to_string())?,
         };
-        let path = dir.join(name);
         let inside = path.strip_prefix(&top).map_err(|_| "not in a repository")?;
         let parts: Option<Vec<&str>> = inside.iter().map(|part| part.to_str()).collect();
         let file = parts.ok_or("its name is not Unicode")?.join("/");
+        // macOS can keep `é` as two characters, where git has one.
+        let file = file.nfc().collect();
         Ok(Source { path, top, file })
     }
-}
-
-/// `name` in the letter case that `dir` keeps it in, which macOS and Windows find in any.
-fn as_kept(dir: &Path, name: &OsStr) -> OsString {
-    let lower = name.to_string_lossy().to_lowercase();
-    let mut kept = None;
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let entry = entry.file_name();
-        if entry == name {
-            return entry;
-        }
-        if entry.to_string_lossy().to_lowercase() == lower {
-            kept = Some(entry);
-        }
-    }
-    kept.unwrap_or_else(|| name.to_os_string())
 }
 
 fn git(top: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(top)
+        // Named, so that git takes no other: a hook sets GIT_DIR, and in a container where the files
+        // belong to another user git finds none by itself.
+        .args(["--git-dir", ".git"])
         .args(args)
         .output()
         .ok()?;
@@ -213,36 +207,20 @@ fn git(top: &Path, args: &[&str]) -> Option<String> {
     out.status.success().then(|| text.trim().to_string())
 }
 
-/// `acme/shop` in `git@github.com:acme/shop.git` and `https://user:secret@host/acme/shop`: the same
-/// name for both, also where a host has two addresses for one repository. None in the path of a
-/// local remote.
+/// `acme/shop` in `git@github.com:acme/shop.git` and `https://user:secret@host/acme/shop`. None in the
+/// path of a local remote.
 fn name_in(remote: &str) -> Option<String> {
-    let (host, path) = match remote.split_once("://") {
+    let path = match remote.split_once("://") {
         Some(("file", _)) => return None,
-        Some((_, address)) => address.split_once('/')?,
+        Some((_, address)) => address.split_once('/')?.1,
         // `host:path`; a drive of Windows has one letter.
-        None => remote
-            .split_once(':')
-            .filter(|(host, _)| host.len() > 1 && !host.contains('/'))?,
+        None => {
+            let (host, path) = remote.split_once(':')?;
+            (host.len() > 1 && !host.contains('/')).then_some(path)?
+        }
     };
-    let host = host.rsplit('@').next()?.to_lowercase();
-    let mut parts: Vec<&str> = path
-        .trim_matches('/')
-        .trim_end_matches(".git")
-        .split('/')
-        .collect();
-    // Azure DevOps: acme/Shop/_git/shop, and v3/acme/Shop/shop over SSH.
-    parts.retain(|part| *part != "_git");
-    match host.strip_suffix(".visualstudio.com") {
-        Some("vs-ssh") => drop(parts.remove(0)),
-        Some(account) => parts.insert(0, account),
-        None if host == "ssh.dev.azure.com" => drop(parts.remove(0)),
-        // Bitbucket Data Center, over https only.
-        None if parts.len() > 2 && parts[0] == "scm" => drop(parts.remove(0)),
-        None => {}
-    }
-    let name = parts.join("/");
-    (!name.is_empty()).then_some(name)
+    let name = path.trim_matches('/').trim_end_matches(".git");
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// Why something was not pushed.
@@ -327,7 +305,7 @@ impl Api {
             let known = matches!(
                 answer["result"].as_str(),
                 Some("created" | "changed" | "unchanged")
-            );
+            ) && answer["path"].is_string();
             return if known { Ok(answer) } else { Err(outdated()) };
         }
         let message = answer
@@ -370,7 +348,8 @@ fn told(answer: &Value, tag: Option<&str>) -> String {
     if let Some(tag) = tag {
         said += &match answer["released"].as_bool() {
             Some(true) => format!(", released {tag}"),
-            _ => format!(", {tag} was already released"),
+            Some(false) => format!(", {tag} was already released"),
+            None => String::new(),
         };
     }
     let deleted: Vec<&str> = answer["deleted"]
@@ -405,30 +384,9 @@ mod tests {
                 "ssh://git@example.com:2222/acme/shop.git",
                 Some("acme/shop"),
             ),
-            (
-                "https://acme@dev.azure.com/acme/Web%20Shop/_git/shop",
-                Some("acme/Web%20Shop/shop"),
-            ),
-            (
-                "git@ssh.dev.azure.com:v3/acme/Web%20Shop/shop",
-                Some("acme/Web%20Shop/shop"),
-            ),
-            (
-                "https://acme.visualstudio.com/Web/_git/shop",
-                Some("acme/Web/shop"),
-            ),
-            (
-                "acme@vs-ssh.visualstudio.com:v3/acme/Web/shop",
-                Some("acme/Web/shop"),
-            ),
-            ("https://git.example.com/scm/web/shop.git", Some("web/shop")),
-            (
-                "ssh://git@git.example.com:7999/web/shop.git",
-                Some("web/shop"),
-            ),
-            ("https://github.com/scm/shop", Some("scm/shop")),
             ("https://github.com/", None),
-            ("https://ssh.dev.azure.com/", None),
+            ("https://github.com", None),
+            ("git@github.com:.git", None),
             ("/srv/git/shop.git", None),
             ("../shop:old", None),
             (r"C:\git\shop", None),

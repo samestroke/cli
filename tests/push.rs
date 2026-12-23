@@ -110,8 +110,14 @@ fn push(dir: &Path, app: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
         "CI_PROJECT_PATH",
         "CI_COMMIT_SHA",
         "SAMESTROKE_TOKEN",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
     ] {
-        command.env_remove(name); // of the CI that runs this
+        command.env_remove(name); // of the CI or computer that runs this
     }
     command
         .arg("push")
@@ -197,7 +203,7 @@ fn takes_the_repository_and_commit_from_the_clone_before_the_ci() {
     let head = git(&top, &["rev-parse", "HEAD"]);
     let sent = |top: &Path, args: &[&str], top_name: &str, name: &str, commit_name: &str| {
         let env = [
-            ("SAMESTROKE_TOKEN", TOKEN),
+            ("SAMESTROKE_TOKEN", " samestroke_secret\n"),
             (top_name, top.to_str().unwrap()),
             (name, "acme/group/web"),
             (commit_name, "abc1234"),
@@ -205,6 +211,7 @@ fn takes_the_repository_and_commit_from_the_clone_before_the_ci() {
         let out = push(&top.join("docs"), &app, &[&["a.puml"], args].concat(), &env);
         assert!(out.status.success(), "{}", text(&out.stderr));
         let sent = pushed.try_recv().unwrap();
+        assert_eq!(sent["token"], TOKEN);
         ["repository", "commit", "file", "name", "tag"].map(|key| sent[key].clone())
     };
     let github = ["GITHUB_WORKSPACE", "GITHUB_REPOSITORY", "GITHUB_SHA"];
@@ -227,7 +234,7 @@ fn takes_the_repository_and_commit_from_the_clone_before_the_ci() {
         json!(["acme/group/web", head, file, null, null])
     );
     // Checked out as an archive, in a container without git; not inside of this repository.
-    let bare = std::env::temp_dir().join(format!("samestroke-push-{}", std::process::id()));
+    let bare = std::env::temp_dir().join("samestroke-push-test");
     std::fs::create_dir_all(bare.join("docs")).unwrap();
     std::fs::write(bare.join(file), "a").unwrap();
     for [dir, name, commit] in [github, gitlab] {
@@ -244,6 +251,9 @@ fn keeps_the_files_of_another_repository_apart() {
     let (app, pushed) = app(|_| (200, json!({ "path": "p", "result": "created" })));
     let top = repository("outer", &[("docs/a.puml", "a")]);
     let inner = repository("outer/docs/inner", &[("a.puml", "inner")]);
+    // A second checkout of the outer one, where `.git` is a file, as in a submodule.
+    let linked = top.join("docs/linked");
+    git(&top, &["worktree", "add", "-q", linked.to_str().unwrap()]);
     let env = [
         ("SAMESTROKE_TOKEN", TOKEN),
         ("GITHUB_WORKSPACE", top.to_str().unwrap()),
@@ -257,23 +267,32 @@ fn keeps_the_files_of_another_repository_apart() {
     let out = push(&top, &app, &["docs", "docs/inner"], &env);
     assert!(text(&out.stderr).contains("the files are in more than one repository"));
 
+    let sent = |dir: &str, more: &[(&str, &str)]| {
+        let out = push(&top, &app, &[dir], &[&env, more].concat());
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let sent = pushed.try_recv().unwrap();
+        [sent["repository"].clone(), sent["file"].clone()]
+    };
+    assert_eq!(sent("docs/linked", &[]), ["acme/shop", "docs/a.puml"]);
+    git(
+        &inner,
+        &["remote", "set-url", "origin", "git@github.com:acme/lib.git"],
+    );
+    let of_outer = top.join(".git");
+    for more in [
+        // In a hook of the outer one.
+        ("GIT_DIR", of_outer.to_str().unwrap()),
+        // In a container where the files belong to another user: git's own switch to test that.
+        ("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1"),
+    ] {
+        assert_eq!(sent("docs/inner", &[more]), ["acme/lib", "a.puml"]);
+    }
+
     // The name that the CI gives is not of this one.
     git(&inner, &["remote", "remove", "origin"]);
     let out = push(&top, &app, &["docs/inner"], &env);
     assert!(text(&out.stderr).contains("name the repository"));
-
-    // A second checkout of the outer one, where `.git` is a file.
-    let linked = top.with_file_name("outer-linked");
-    let _ = std::fs::remove_dir_all(&linked);
-    git(&top, &["worktree", "add", "-q", linked.to_str().unwrap()]);
     assert_eq!(pushed.try_iter().count(), 0);
-    let out = push(&linked.join("docs"), &app, &["."], &env[..1]);
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    let sent = pushed.try_recv().unwrap();
-    assert_eq!(
-        (&sent["repository"], &sent["file"]),
-        (&json!("acme/shop"), &json!("docs/a.puml"))
-    );
 }
 
 #[test]
@@ -284,9 +303,12 @@ fn knows_a_file_by_the_name_that_the_repository_has_for_it() {
         ("docs/Order.puml", "docs/Order.puml"),
         ("notes.txt", "notes.txt"),
     ];
-    if cfg!(any(target_os = "macos", windows)) {
+    // As most disks of macOS and Windows find it.
+    if top.join("DOCS/order.PUML").exists() {
         names.push(("DOCS/order.PUML", "docs/Order.puml"));
     }
+    std::fs::write(top.join("re\u{301}sume\u{301}.puml"), "c").unwrap();
+    names.push(("re\u{301}sume\u{301}.puml", "r\u{e9}sum\u{e9}.puml"));
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink("docs/Order.puml", top.join("link.puml")).unwrap();
@@ -309,6 +331,7 @@ fn goes_on_after_a_refused_file_and_stops_when_the_others_would_fail_too() {
         "broken" => (500, json!({ "message": "Out of shared memory" })),
         "a page" => (200, json!("<!doctype html>")),
         "newer" => (200, json!({ "path": "shop/b.puml", "result": "queued" })),
+        "nowhere" => (200, json!({ "result": "created" })),
         "lost" => (0, Value::Null),
         _ => (200, json!({ "path": "shop/c.puml", "result": "created" })),
     });
@@ -348,6 +371,7 @@ samestroke: 2 of 3 files not pushed
         ("broken", "the Samestroke app answered with status 500"),
         ("a page", "the Samestroke app could not be reached: "),
         ("newer", outdated),
+        ("nowhere", outdated),
         ("lost", "the Samestroke app could not be reached: "),
     ] {
         let ([done, failed], count) = run(b"a", answer);
