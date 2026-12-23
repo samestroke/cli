@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 
 const TOKEN: &str = "samestroke_secret";
 
-/// Starts the app, which answers a push with what `answer` makes of it. Returns its address and what
-/// is pushed to it.
+/// Starts the app, which answers a push with what `answer` makes of it: a status, or 0 to hang up, and
+/// JSON, or a text that is none. Returns its address and what is pushed to it.
 fn app(answer: fn(&Value) -> (u16, Value)) -> (String, Receiver<Value>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
@@ -47,10 +47,16 @@ fn app(answer: fn(&Value) -> (u16, Value)) -> (String, Receiver<Value>) {
                     send.send(body).unwrap();
                     answer
                 }
-                other => panic!("{other}"),
+                _ => (404, json!({ "message": "Not here" })),
             };
-            let answer = answer.to_string();
-            write!(stream, "HTTP/1.1 {status} \r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{answer}", answer.len()).unwrap();
+            if status == 0 {
+                continue;
+            }
+            let answer = match answer {
+                Value::String(text) => text,
+                json => json.to_string(),
+            };
+            write!(stream, "HTTP/1.1 {status} \r\nLocation: /push\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{answer}", answer.len()).unwrap();
         }
     });
     (address, pushed)
@@ -97,8 +103,10 @@ fn repository(name: &str, files: &[(&str, &str)]) -> PathBuf {
 fn push(dir: &Path, app: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_samestroke"));
     for name in [
+        "GITHUB_WORKSPACE",
         "GITHUB_REPOSITORY",
         "GITHUB_SHA",
+        "CI_PROJECT_DIR",
         "CI_PROJECT_PATH",
         "CI_COMMIT_SHA",
         "SAMESTROKE_TOKEN",
@@ -183,98 +191,179 @@ docs/users.PUML: updated Shop/Users.puml, released v2, deleted v1, by hand to ma
 }
 
 #[test]
-fn takes_the_repository_and_commit_from_the_ci_or_an_option() {
+fn takes_the_repository_and_commit_from_the_clone_before_the_ci() {
     let (app, pushed) = app(|_| (200, json!({ "path": "p", "result": "created" })));
-    let top = repository("names", &[("a.puml", "a")]);
-    let token = ("SAMESTROKE_TOKEN", TOKEN);
-    for (args, env, repository, commit) in [
-        (
-            &[][..],
-            &[
-                token,
-                ("GITHUB_REPOSITORY", "acme/web"),
-                ("GITHUB_SHA", "abc1234"),
-            ][..],
-            "acme/web",
-            "abc1234",
-        ),
-        (
-            &[],
-            &[
-                token,
-                ("CI_PROJECT_PATH", "acme/group/web"),
-                ("CI_COMMIT_SHA", "abc1235"),
-            ],
-            "acme/group/web",
-            "abc1235",
-        ),
-        (
-            &["--repository", "acme/other", "--name", "Order"],
-            &[
-                token,
-                ("GITHUB_REPOSITORY", "acme/web"),
-                ("GITHUB_SHA", "abc1236"),
-            ],
-            "acme/other",
-            "abc1236",
-        ),
-    ] {
-        let out = push(&top, &app, &[&["a.puml"], args].concat(), env);
+    let top = repository("names", &[("docs/a.puml", "a")]);
+    let head = git(&top, &["rev-parse", "HEAD"]);
+    let sent = |top: &Path, args: &[&str], top_name: &str, name: &str, commit_name: &str| {
+        let env = [
+            ("SAMESTROKE_TOKEN", TOKEN),
+            (top_name, top.to_str().unwrap()),
+            (name, "acme/group/web"),
+            (commit_name, "abc1234"),
+        ];
+        let out = push(&top.join("docs"), &app, &[&["a.puml"], args].concat(), &env);
         assert!(out.status.success(), "{}", text(&out.stderr));
         let sent = pushed.try_recv().unwrap();
+        ["repository", "commit", "file", "name", "tag"].map(|key| sent[key].clone())
+    };
+    let github = ["GITHUB_WORKSPACE", "GITHUB_REPOSITORY", "GITHUB_SHA"];
+    let gitlab = ["CI_PROJECT_DIR", "CI_PROJECT_PATH", "CI_COMMIT_SHA"];
+    let file = "docs/a.puml";
+    for [dir, name, commit] in [github, gitlab] {
         assert_eq!(
-            (&sent["repository"], &sent["commit"]),
-            (&json!(repository), &json!(commit))
+            json!(sent(&top, &["--tag", ""], dir, name, commit)),
+            json!(["acme/shop", head, file, null, null])
         );
+    }
+    let given = ["--repository=acme/other", "--name", "Order", "--tag=a=b"];
+    assert_eq!(
+        json!(sent(&top, &given, github[0], github[1], github[2])),
+        json!(["acme/other", head, file, "Order", "a=b"])
+    );
+    git(&top, &["remote", "remove", "origin"]);
+    assert_eq!(
+        json!(sent(&top, &[], github[0], github[1], github[2])),
+        json!(["acme/group/web", head, file, null, null])
+    );
+    // Checked out as an archive, in a container without git; not inside of this repository.
+    let bare = std::env::temp_dir().join(format!("samestroke-push-{}", std::process::id()));
+    std::fs::create_dir_all(bare.join("docs")).unwrap();
+    std::fs::write(bare.join(file), "a").unwrap();
+    for [dir, name, commit] in [github, gitlab] {
         assert_eq!(
-            sent["name"],
-            if args.is_empty() {
-                Value::Null
-            } else {
-                json!("Order")
-            }
+            json!(sent(&bare, &[], dir, name, commit)),
+            json!(["acme/group/web", "abc1234", file, null, null])
         );
+    }
+    std::fs::remove_dir_all(&bare).unwrap();
+}
+
+#[test]
+fn keeps_the_files_of_another_repository_apart() {
+    let (app, pushed) = app(|_| (200, json!({ "path": "p", "result": "created" })));
+    let top = repository("outer", &[("docs/a.puml", "a")]);
+    let inner = repository("outer/docs/inner", &[("a.puml", "inner")]);
+    let env = [
+        ("SAMESTROKE_TOKEN", TOKEN),
+        ("GITHUB_WORKSPACE", top.to_str().unwrap()),
+        ("GITHUB_REPOSITORY", "acme/web"),
+    ];
+    let out = push(&top, &app, &["docs"], &env);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let sent: Vec<_> = pushed.try_iter().map(|p| p["file"].clone()).collect();
+    assert_eq!(sent, ["docs/a.puml"]);
+
+    let out = push(&top, &app, &["docs", "docs/inner"], &env);
+    assert!(text(&out.stderr).contains("the files are in more than one repository"));
+
+    // The name that the CI gives is not of this one.
+    git(&inner, &["remote", "remove", "origin"]);
+    let out = push(&top, &app, &["docs/inner"], &env);
+    assert!(text(&out.stderr).contains("name the repository"));
+
+    // A second checkout of the outer one, where `.git` is a file.
+    let linked = top.with_file_name("outer-linked");
+    let _ = std::fs::remove_dir_all(&linked);
+    git(&top, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+    assert_eq!(pushed.try_iter().count(), 0);
+    let out = push(&linked.join("docs"), &app, &["."], &env[..1]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let sent = pushed.try_recv().unwrap();
+    assert_eq!(
+        (&sent["repository"], &sent["file"]),
+        (&json!("acme/shop"), &json!("docs/a.puml"))
+    );
+}
+
+#[test]
+fn knows_a_file_by_the_name_that_the_repository_has_for_it() {
+    let (app, pushed) = app(|_| (200, json!({ "path": "p", "result": "created" })));
+    let top = repository("kept", &[("docs/Order.puml", "a"), ("notes.txt", "b")]);
+    let mut names = vec![
+        ("docs/Order.puml", "docs/Order.puml"),
+        ("notes.txt", "notes.txt"),
+    ];
+    if cfg!(any(target_os = "macos", windows)) {
+        names.push(("DOCS/order.PUML", "docs/Order.puml"));
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("docs/Order.puml", top.join("link.puml")).unwrap();
+        names.push(("link.puml", "link.puml"));
+    }
+    for (given, file) in names {
+        let out = push(&top, &app, &[given], &[("SAMESTROKE_TOKEN", TOKEN)]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert_eq!(pushed.try_recv().unwrap()["file"], file);
     }
 }
 
 #[test]
-fn goes_on_after_a_refused_file_and_stops_at_a_refused_token() {
-    let (app, pushed) = app(
-        |body| match (body["token"] == TOKEN, body["text"].as_str()) {
-            (false, _) => (401, json!({ "message": "The access token is wrong." })),
-            (_, Some("full")) => (400, json!({ "message": "Your library is full." })),
-            _ => (200, json!({ "path": "shop/b.puml", "result": "created" })),
-        },
-    );
+fn goes_on_after_a_refused_file_and_stops_when_the_others_would_fail_too() {
+    let (app, pushed) = app(|body| match body["text"].as_str().unwrap() {
+        "full" => (400, json!({ "message": "Your library is full." })),
+        "wrong token" => (401, json!({ "message": "The access token is wrong." })),
+        "moved" => (307, json!({})),
+        "gone" => (404, json!({ "message": "No function matches" })),
+        "broken" => (500, json!({ "message": "Out of shared memory" })),
+        "a page" => (200, json!("<!doctype html>")),
+        "newer" => (200, json!({ "path": "shop/b.puml", "result": "queued" })),
+        "lost" => (0, Value::Null),
+        _ => (200, json!({ "path": "shop/c.puml", "result": "created" })),
+    });
     let top = repository(
         "refused",
-        &[("a.puml", "full"), ("b.puml", "b"), ("c.puml", "full")],
+        &[("a.puml", ""), ("b.puml", ""), ("c.puml", "c")],
     );
-    let out = push(&top, &app, &["."], &[("SAMESTROKE_TOKEN", TOKEN)]);
-    assert!(!out.status.success());
-    assert_eq!(text(&out.stdout), "b.puml: added as shop/b.puml\n");
+    let run = |a: &[u8], b: &str| {
+        std::fs::write(top.join("a.puml"), a).unwrap();
+        std::fs::write(top.join("b.puml"), b).unwrap();
+        let out = push(&top, &app, &["."], &[("SAMESTROKE_TOKEN", TOKEN)]);
+        assert!(!out.status.success());
+        let said = [text(&out.stdout), text(&out.stderr)];
+        (said, pushed.try_iter().count())
+    };
+    let not_unicode = b"\xe9";
     assert_eq!(
-        text(&out.stderr),
-        "\
-samestroke: a.puml: Your library is full.
-samestroke: c.puml: Your library is full.
+        run(not_unicode, "full"),
+        (
+            [
+                "c.puml: added as shop/c.puml\n".into(),
+                "\
+samestroke: a.puml: stream did not contain valid UTF-8
+samestroke: b.puml: Your library is full.
 samestroke: 2 of 3 files not pushed
 "
+                .into()
+            ],
+            2
+        )
     );
-    assert_eq!(pushed.try_iter().count(), 3);
-
-    let out = push(
-        &top,
-        &app,
-        &["."],
-        &[("SAMESTROKE_TOKEN", "samestroke_wrong")],
-    );
-    assert!(!out.status.success());
-    assert_eq!(
-        text(&out.stderr),
-        "samestroke: The access token is wrong.\n"
-    );
-    assert_eq!(pushed.try_iter().count(), 1);
+    let outdated = "the Samestroke app does not work with this version of samestroke, update it";
+    for (answer, why) in [
+        ("wrong token", "The access token is wrong."),
+        ("moved", "the Samestroke app answered with status 307"),
+        ("gone", outdated),
+        ("broken", "the Samestroke app answered with status 500"),
+        ("a page", "the Samestroke app could not be reached: "),
+        ("newer", outdated),
+        ("lost", "the Samestroke app could not be reached: "),
+    ] {
+        let ([done, failed], count) = run(b"a", answer);
+        assert_eq!(
+            (done.as_str(), count),
+            ("a.puml: added as shop/c.puml\n", 2),
+            "{answer}"
+        );
+        let lines: Vec<_> = failed.lines().collect();
+        assert_eq!(lines.len(), 2, "{failed}");
+        assert!(
+            lines[0].starts_with(&format!("samestroke: b.puml: {why}")),
+            "{failed}"
+        );
+        assert_eq!(lines[1], "samestroke: 2 of 3 files not pushed");
+    }
 }
 
 #[test]
@@ -293,6 +382,11 @@ fn says_what_is_missing_before_it_sends_anything() {
         ),
         (&[], token, "no path given"),
         (&["a.puml", "--tag"], token, "--tag needs a value"),
+        (
+            &["a.puml", "--token=samestroke_secret"],
+            token,
+            "unknown option `--token`",
+        ),
         (&["none.puml"], token, "none.puml: "),
         (&["empty"], token, "no diagram files found"),
         (
@@ -309,8 +403,8 @@ fn says_what_is_missing_before_it_sends_anything() {
             text(&out.stderr)
         );
     }
-    git(&top, &["remote", "remove", "origin"]);
-    let out = push(&top, &app, &["a.puml"], token);
-    assert!(text(&out.stderr).contains("name the repository: --repository acme/shop"));
+    // An app that says nothing of where to push.
+    let out = push(&top, &format!("{app}/old"), &["a.puml"], token);
+    assert!(text(&out.stderr).contains("/old could not be read: status 404"));
     assert_eq!(pushed.try_iter().count(), 0);
 }

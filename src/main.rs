@@ -21,8 +21,8 @@ push sends diagram files, or those under a directory, to your library in the Sam
 the access token in SAMESTROKE_TOKEN. Make one there, from the account menu.
 
       --tag <tag>          also release the diagrams as this version
-      --repository <name>  the repository they come from, such as acme/shop; found by itself in
-                           GitHub Actions, GitLab CI and any clone with a remote
+      --repository <name>  the repository they come from, such as acme/shop, instead of the one that
+                           the remote `origin` or the CI names
       --name <name>        what to call the diagram of one file in the library, instead of the
                            file's name; only the push that adds it reads this
 ";
@@ -82,7 +82,8 @@ fn import(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             let is_output = BUILD_DIRS.contains(&name) && parent.join("src").is_dir();
             is_output || (is_test && !tests)
         };
-        collect(p, &["java"], &skip, &mut files).map_err(|e| format!("{}: {e}", p.display()))?;
+        collect(p, &|extension| extension == "java", &skip, &mut files)
+            .map_err(|e| format!("{}: {e}", p.display()))?;
     }
     files.sort();
     files.dedup();
@@ -114,17 +115,20 @@ fn import(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     Ok(())
 }
 
-/// Adds `path`, or the files under it, that have one of `extensions`. Leaves out hidden directories,
+/// Adds `path`, or the files under it, whose extension is `wanted`. Leaves out hidden directories,
 /// `node_modules` and those that `skip` names by their parent and name.
 fn collect(
     path: &Path,
-    extensions: &[&str],
+    wanted: &dyn Fn(&str) -> bool,
     skip: &dyn Fn(&Path, &str) -> bool,
     out: &mut Vec<PathBuf>,
 ) -> std::io::Result<()> {
     if path.is_file() {
-        let extension = path.extension().and_then(|e| e.to_str());
-        if extension.is_some_and(|e| extensions.iter().any(|x| x.eq_ignore_ascii_case(e))) {
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(wanted)
+        {
             out.push(path.to_path_buf());
         }
         return Ok(());
@@ -143,7 +147,7 @@ fn collect(
                 continue;
             }
         }
-        collect(&child, extensions, skip, out)?;
+        collect(&child, wanted, skip, out)?;
     }
     Ok(())
 }

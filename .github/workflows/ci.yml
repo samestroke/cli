@@ -38,6 +38,20 @@ jobs:
             "https://github.com/plantuml/plantuml/releases/download/v${PLANTUML_VERSION}/plantuml-${PLANTUML_VERSION}.jar"
           java -Djava.awt.headless=true -jar "$RUNNER_TEMP/plantuml.jar" -checkonly tests/java-shop.puml
 
+  # A release has a program for Windows too.
+  test-windows:
+    name: Test on Windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test
+
   # What a release would publish, and whether release.yml matches dist-workspace.toml.
   release-plan:
     name: Release plan

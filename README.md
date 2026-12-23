@@ -59,14 +59,16 @@ compare and share; change the file and push again to update it.
    the account menu. Make a token and copy it.
 2. In your repository on GitHub, open **Settings → Secrets and variables → Actions** and add it as a
    secret named `SAMESTROKE_TOKEN`.
-3. Add `.github/workflows/diagrams.yml`, with the directory of your diagrams instead of `docs`:
+3. Add `.github/workflows/diagrams.yml`, with the directory of your diagrams instead of `docs` and
+   your default branch instead of `main`:
 
 ```yaml
 name: Diagrams
 on:
   push:
     branches: [main]
-    paths: ["docs/**"]
+    paths: ["docs/**", ".github/workflows/diagrams.yml"]
+  workflow_dispatch: # by hand, from the Actions tab
 permissions:
   contents: read
 concurrency: diagrams # one push at a time, so an older one never ends last
@@ -101,15 +103,18 @@ diagrams:
 Good to know:
 
 - Name files or directories. In a directory every PlantUML file is pushed, except in hidden
-  directories and `node_modules`.
+  directories, `node_modules` and submodules. Symbolic links are left out too, unless you name them.
 - The first push adds the diagram, in a folder named after the repository. It counts as one of the
   diagrams of your plan. Rename or move it there as you like: later pushes still find it, by the
   repository and the path of the file. A file that you move or rename in the repository becomes
   another diagram.
 - A file that you delete from the repository stays in your library until you delete it there.
-- `--tag v1.2` also releases the diagrams as that version. When your plan keeps a limited number of
+- The repository is named after its remote `origin`. Where that differs from one clone to another, as
+  in a fork, give the name yourself: `--repository acme/shop`.
+- `--tag v1.2` also releases the diagrams as that version; an empty tag does not. When your plan keeps a limited number of
   versions, the oldest is deleted to make room, and the push says so.
-- When a file cannot be pushed, the others still are, and the command fails at the end.
+- When a file cannot be pushed, the others still are, and the command fails at the end. It stops at
+  once when no file could be, such as with a wrong token.
 - Only the diagram files are sent, with their path, the name of the repository and the commit.
 
 ## Develop

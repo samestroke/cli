@@ -1,12 +1,14 @@
 //! `samestroke push`: keeps the diagram files of a repository in the user's library in the Samestroke
 //! app. A diagram there is known by its repository and file, so each push updates the same one.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use ureq::Agent;
+use ureq::tls::{RootCerts, TlsConfig};
 
 use crate::{USAGE, collect};
 
@@ -16,17 +18,24 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut paths = Vec::new();
     let (mut tag, mut repository, mut name) = (None, None, None);
     while let Some(arg) = args.next() {
-        let option = match arg.as_str() {
+        if !arg.starts_with('-') {
+            paths.push(PathBuf::from(arg));
+            continue;
+        }
+        let (option, value) = match arg.split_once('=') {
+            Some((option, value)) => (option, Some(value.to_string())),
+            None => (arg.as_str(), None),
+        };
+        let given = match option {
             "--tag" => &mut tag,
             "--repository" => &mut repository,
             "--name" => &mut name,
-            a if a.starts_with('-') => return Err(format!("unknown option `{a}`\n\n{USAGE}")),
-            _ => {
-                paths.push(PathBuf::from(arg));
-                continue;
-            }
+            _ => return Err(format!("unknown option `{option}`\n\n{USAGE}")),
         };
-        *option = Some(args.next().ok_or_else(|| format!("{arg} needs a value"))?);
+        let value = value.or_else(|| args.next());
+        let value = value.ok_or_else(|| format!("{option} needs a value"))?;
+        // Blank counts as not given: `--tag "$CI_COMMIT_TAG"` works for a job without a tag too.
+        *given = Some(value).filter(|v| !v.trim().is_empty());
     }
     if paths.is_empty() {
         return Err(format!("no path given\n\n{USAGE}"));
@@ -37,6 +46,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     })?;
 
     let api = Api::of_app()?;
+    let is_diagram = |e: &str| api.extensions.iter().any(|x| x.eq_ignore_ascii_case(e));
+    // A repository inside of this one, such as a submodule, pushes its own files.
+    let is_repository = |parent: &Path, name: &str| parent.join(name).join(".git").exists();
     let mut files = Vec::new();
     for path in &paths {
         // A file that is named is always sent: the app says what is wrong with it.
@@ -44,16 +56,16 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             files.push(path.clone());
             continue;
         }
-        let extensions: Vec<&str> = api.extensions.iter().map(String::as_str).collect();
-        collect(path, &extensions, &|_, _| false, &mut files)
+        collect(path, &is_diagram, &is_repository, &mut files)
             .map_err(|e| format!("{}: {e}", path.display()))?;
     }
     if files.is_empty() {
         return Err("no diagram files found".into());
     }
+    let ci = Ci::here();
     let mut sources = Vec::new();
     for path in files {
-        let source = Source::of(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let source = Source::of(&path, &ci).map_err(|e| format!("{}: {e}", path.display()))?;
         if !sources.contains(&source) {
             sources.push(source);
         }
@@ -66,42 +78,78 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     if sources.iter().any(|s| s.top != *top) {
         return Err("the files are in more than one repository: push each on its own".into());
     }
-    let repository = match repository.or_else(|| repository_of(top)) {
-        Some(repository) => repository,
-        None => return Err("name the repository: --repository acme/shop".into()),
-    };
-    let commit = commit_of(top);
+    // The clone itself comes first: the CI names its own repository, also for a file of another one.
+    let ci = ci.filter(|ci| ci.top == *top);
+    let repository = repository
+        .or_else(|| name_in(&git(top, &["remote", "get-url", "origin"])?))
+        .or_else(|| ci.as_ref()?.repository.clone())
+        .ok_or("name the repository: --repository acme/shop")?;
+    let commit = git(top, &["rev-parse", "HEAD"]).or_else(|| ci?.commit);
 
-    let mut failed = 0;
+    let mut pushed = 0;
     for Source { path, file, .. } in &sources {
-        let pushed = std::fs::read_to_string(path)
+        let answer = std::fs::read_to_string(path)
             .map_err(|e| Refusal::File(e.to_string()))
             .and_then(|text| {
                 api.push(&json!({
-                    "token": token, "repository": repository, "file": file, "name": name, "tag": tag, "commit": commit,
+                    "token": token,
+                    "repository": repository,
+                    "file": file,
+                    "name": name,
+                    "tag": tag,
+                    "commit": commit,
                     // As the app reads a file: a byte order mark is none of its text.
                     "text": text.strip_prefix('\u{feff}').unwrap_or(&text),
                 }))
             });
-        match pushed {
-            Ok(answer) => println!("{file}: {}", told(&answer, tag.as_deref())),
-            Err(Refusal::File(why)) => {
-                eprintln!("samestroke: {file}: {why}");
-                failed += 1;
+        match answer {
+            Ok(answer) => {
+                println!("{file}: {}", told(&answer, tag.as_deref()));
+                pushed += 1;
             }
+            Err(Refusal::File(why)) => eprintln!("samestroke: {file}: {why}"),
             // The other files would fail the same way.
-            Err(Refusal::All(why)) => return Err(why),
+            Err(Refusal::All(why)) => {
+                eprintln!("samestroke: {file}: {why}");
+                break;
+            }
         }
     }
-    match failed {
+    match sources.len() - pushed {
         0 => Ok(()),
-        _ => Err(format!("{failed} of {} files not pushed", sources.len())),
+        failed => Err(format!("{failed} of {} files not pushed", sources.len())),
     }
 }
 
-/// A set, not empty variable of the environment.
+/// A variable of the environment, without the white space around it; none when it is blank.
 fn variable(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+    let value = std::env::var(name).ok()?.trim().to_string();
+    (!value.is_empty()).then_some(value)
+}
+
+/// What GitHub Actions or GitLab CI says of the repository it runs for.
+struct Ci {
+    /// Where its files are.
+    top: PathBuf,
+    repository: Option<String>,
+    commit: Option<String>,
+}
+
+impl Ci {
+    fn here() -> Option<Ci> {
+        [
+            ["GITHUB_WORKSPACE", "GITHUB_REPOSITORY", "GITHUB_SHA"],
+            ["CI_PROJECT_DIR", "CI_PROJECT_PATH", "CI_COMMIT_SHA"],
+        ]
+        .into_iter()
+        .find_map(|[top, repository, commit]| {
+            Some(Ci {
+                top: Path::new(&variable(top)?).canonicalize().ok()?,
+                repository: variable(repository),
+                commit: variable(commit),
+            })
+        })
+    }
 }
 
 /// A diagram file and where it is in its repository.
@@ -115,24 +163,43 @@ struct Source {
 }
 
 impl Source {
-    fn of(path: &Path) -> Result<Source, String> {
+    fn of(path: &Path, ci: &Option<Ci>) -> Result<Source, String> {
         // Of the directory only: a linked file is known by where the link is.
         let dir = match path.parent() {
             Some(dir) if !dir.as_os_str().is_empty() => dir,
             _ => Path::new("."),
         };
         let dir = dir.canonicalize().map_err(|e| e.to_string())?;
-        let path = dir.join(path.file_name().ok_or("not a file")?);
+        let name = as_kept(&dir, path.file_name().ok_or("not a file")?);
         // Not asked of git, which refuses in a container where the files belong to another user.
-        let top = match dir.ancestors().find(|d| d.join(".git").exists()) {
-            Some(top) => top.to_path_buf(),
-            None => Path::new(".").canonicalize().map_err(|e| e.to_string())?,
+        let top = match (dir.ancestors().find(|d| d.join(".git").exists()), ci) {
+            (Some(top), _) => top.to_path_buf(),
+            // Checked out without git.
+            (None, Some(ci)) if dir.starts_with(&ci.top) => ci.top.clone(),
+            _ => Path::new(".").canonicalize().map_err(|e| e.to_string())?,
         };
+        let path = dir.join(name);
         let inside = path.strip_prefix(&top).map_err(|_| "not in a repository")?;
         let parts: Option<Vec<&str>> = inside.iter().map(|part| part.to_str()).collect();
         let file = parts.ok_or("its name is not Unicode")?.join("/");
         Ok(Source { path, top, file })
     }
+}
+
+/// `name` in the letter case that `dir` keeps it in, which macOS and Windows find in any.
+fn as_kept(dir: &Path, name: &OsStr) -> OsString {
+    let lower = name.to_string_lossy().to_lowercase();
+    let mut kept = None;
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let entry = entry.file_name();
+        if entry == name {
+            return entry;
+        }
+        if entry.to_string_lossy().to_lowercase() == lower {
+            kept = Some(entry);
+        }
+    }
+    kept.unwrap_or_else(|| name.to_os_string())
 }
 
 fn git(top: &Path, args: &[&str]) -> Option<String> {
@@ -146,35 +213,36 @@ fn git(top: &Path, args: &[&str]) -> Option<String> {
     out.status.success().then(|| text.trim().to_string())
 }
 
-/// The name of a repository, as its CI or its remote has it.
-fn repository_of(top: &Path) -> Option<String> {
-    variable("GITHUB_REPOSITORY")
-        .or_else(|| variable("CI_PROJECT_PATH"))
-        .or_else(|| name_in(&git(top, &["remote", "get-url", "origin"])?))
-}
-
-fn commit_of(top: &Path) -> Option<String> {
-    variable("GITHUB_SHA")
-        .or_else(|| variable("CI_COMMIT_SHA"))
-        .or_else(|| git(top, &["rev-parse", "HEAD"]))
-}
-
-/// `acme/shop` in `git@github.com:acme/shop.git` and `https://user:secret@host/acme/shop`; none in
-/// the path of a local remote.
+/// `acme/shop` in `git@github.com:acme/shop.git` and `https://user:secret@host/acme/shop`: the same
+/// name for both, also where a host has two addresses for one repository. None in the path of a
+/// local remote.
 fn name_in(remote: &str) -> Option<String> {
-    let path = match remote.split_once("://") {
+    let (host, path) = match remote.split_once("://") {
         Some(("file", _)) => return None,
-        Some((_, address)) => address.split_once('/')?.1,
+        Some((_, address)) => address.split_once('/')?,
         // `host:path`; a drive of Windows has one letter.
-        None => {
-            remote
-                .split_once(':')
-                .filter(|(host, _)| host.len() > 1 && !host.contains('/'))?
-                .1
-        }
+        None => remote
+            .split_once(':')
+            .filter(|(host, _)| host.len() > 1 && !host.contains('/'))?,
     };
-    let name = path.trim_matches('/').trim_end_matches(".git");
-    (!name.is_empty()).then(|| name.to_string())
+    let host = host.rsplit('@').next()?.to_lowercase();
+    let mut parts: Vec<&str> = path
+        .trim_matches('/')
+        .trim_end_matches(".git")
+        .split('/')
+        .collect();
+    // Azure DevOps: acme/Shop/_git/shop, and v3/acme/Shop/shop over SSH.
+    parts.retain(|part| *part != "_git");
+    match host.strip_suffix(".visualstudio.com") {
+        Some("vs-ssh") => drop(parts.remove(0)),
+        Some(account) => parts.insert(0, account),
+        None if host == "ssh.dev.azure.com" => drop(parts.remove(0)),
+        // Bitbucket Data Center, over https only.
+        None if parts.len() > 2 && parts[0] == "scm" => drop(parts.remove(0)),
+        None => {}
+    }
+    let name = parts.join("/");
+    (!name.is_empty()).then_some(name)
 }
 
 /// Why something was not pushed.
@@ -200,13 +268,7 @@ impl Api {
         // For the tests, and for a copy of the app on this computer.
         let other = variable("SAMESTROKE_APP");
         let app = other.as_deref().unwrap_or(APP);
-        let agent: Agent = Agent::config_builder()
-            .https_only(other.is_none())
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(60)))
-            .user_agent(concat!("samestroke/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .into();
+        let agent = agent_for(app);
         let unreadable = |why: String| format!("{app} could not be read: {why}");
         let mut response = agent
             .get(format!("{app}/push.json"))
@@ -242,6 +304,12 @@ impl Api {
     fn push(&self, body: &Value) -> Result<Value, Refusal> {
         let failed =
             |e: ureq::Error| Refusal::All(format!("the Samestroke app could not be reached: {e}"));
+        let outdated = || {
+            Refusal::All(
+                "the Samestroke app does not work with this version of samestroke, update it"
+                    .into(),
+            )
+        };
         let mut response = self
             .agent
             .post(&self.url)
@@ -253,20 +321,42 @@ impl Api {
             .send_json(body)
             .map_err(failed)?;
         let status = response.status();
-        let answer: Value = response.body_mut().read_json().unwrap_or_default();
+        let answer = response.body_mut().read_json::<Value>();
         if status.is_success() {
-            return Ok(answer);
+            let answer = answer.map_err(failed)?;
+            let known = matches!(
+                answer["result"].as_str(),
+                Some("created" | "changed" | "unchanged")
+            );
+            return if known { Ok(answer) } else { Err(outdated()) };
         }
-        let why = match answer["message"].as_str() {
-            Some(message) => message.to_string(),
-            None => format!("the Samestroke app answered with status {status}"),
-        };
-        Err(if status == 400 {
-            Refusal::File(why)
-        } else {
-            Refusal::All(why)
+        let message = answer
+            .ok()
+            .and_then(|a| Some(a["message"].as_str()?.to_string()));
+        Err(match (status.as_u16(), message) {
+            // What is wrong with the file, and with the token.
+            (400, Some(message)) => Refusal::File(message),
+            (401, Some(message)) => Refusal::All(message),
+            (404, _) => outdated(),
+            _ => Refusal::All(format!("the Samestroke app answered with status {status}")),
         })
     }
+}
+
+/// What asks `app` and the address that it gives. Never without encryption when `app` has it.
+fn agent_for(app: &str) -> Agent {
+    // The certificates of the system: a company that reads its own traffic adds its own there.
+    let tls = TlsConfig::builder()
+        .root_certs(RootCerts::PlatformVerifier)
+        .build();
+    Agent::config_builder()
+        .https_only(!app.starts_with("http://"))
+        .tls_config(tls)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(60)))
+        .user_agent(concat!("samestroke/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into()
 }
 
 /// What a push did, for the log.
@@ -300,7 +390,7 @@ fn told(answer: &Value, tag: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::name_in;
+    use super::{agent_for, name_in};
 
     #[test]
     fn names_a_repository_by_its_remote() {
@@ -315,12 +405,53 @@ mod tests {
                 "ssh://git@example.com:2222/acme/shop.git",
                 Some("acme/shop"),
             ),
+            (
+                "https://acme@dev.azure.com/acme/Web%20Shop/_git/shop",
+                Some("acme/Web%20Shop/shop"),
+            ),
+            (
+                "git@ssh.dev.azure.com:v3/acme/Web%20Shop/shop",
+                Some("acme/Web%20Shop/shop"),
+            ),
+            (
+                "https://acme.visualstudio.com/Web/_git/shop",
+                Some("acme/Web/shop"),
+            ),
+            (
+                "acme@vs-ssh.visualstudio.com:v3/acme/Web/shop",
+                Some("acme/Web/shop"),
+            ),
+            ("https://git.example.com/scm/web/shop.git", Some("web/shop")),
+            (
+                "ssh://git@git.example.com:7999/web/shop.git",
+                Some("web/shop"),
+            ),
+            ("https://github.com/scm/shop", Some("scm/shop")),
+            ("https://github.com/", None),
+            ("https://ssh.dev.azure.com/", None),
             ("/srv/git/shop.git", None),
             ("../shop:old", None),
             (r"C:\git\shop", None),
             ("file:///srv/git/shop.git", None),
         ] {
             assert_eq!(name_in(remote).as_deref(), name, "{remote}");
+        }
+    }
+
+    #[test]
+    fn goes_nowhere_without_encryption_when_the_app_has_it() {
+        for (app, refused) in [
+            ("https://app.example.com", true),
+            ("http://localhost:1", false),
+        ] {
+            // Nothing listens there.
+            let asked = agent_for(app).get("http://127.0.0.1:1/push").call();
+            let error = asked.unwrap_err();
+            assert_eq!(
+                matches!(error, ureq::Error::RequireHttpsOnly(_)),
+                refused,
+                "{error}"
+            );
         }
     }
 }

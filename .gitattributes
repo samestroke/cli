@@ -1,0 +1,2 @@
+# The tests compare files with what the program writes, on Windows too.
+* text=auto eol=lf
