@@ -641,7 +641,7 @@ dependencies = [
 
 [[package]]
 name = "samestroke-cli"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "serde_json",
  "tree-sitter",
