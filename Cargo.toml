@@ -5,7 +5,7 @@ edition = "2024"
 license = "MIT"
 repository = "https://github.com/samestroke/cli"
 homepage = "https://samestroke.com"
-description = "Generates PlantUML class diagrams from source code"
+description = "Generates PlantUML class diagrams from source code, and pushes the diagrams of a repository to Samestroke"
 # Ships as release binaries and through Homebrew, not on crates.io.
 publish = false
 
@@ -14,8 +14,10 @@ name = "samestroke"
 path = "src/main.rs"
 
 [dependencies]
+serde_json = "1.0.154"
 tree-sitter = "0.27.2"
 tree-sitter-java = "0.23.5"
+ureq = { version = "3.6.0", default-features = false, features = ["json", "rustls"] }
 
 [profile.release]
 opt-level = "s"
