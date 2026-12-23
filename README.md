@@ -1,6 +1,6 @@
 # samestroke
 
-Works with PlantUML diagrams next to your code:
+Works with diagrams next to your code:
 
 - `samestroke import` generates a class diagram from source code. Point it at a Java project and it
   writes one `.puml` file with every type, its members, and how the types relate.
@@ -12,8 +12,9 @@ samestroke import path/to/project -o docs/project.puml
 samestroke push docs
 ```
 
-A diagram file is plain PlantUML: open it in the Samestroke app to arrange and edit it, or in
-anything else that reads PlantUML.
+A class or sequence diagram is plain PlantUML, and a database diagram is [DBML](https://dbml.dbdiagram.io)
+in a `.dbml` file. Open them in the Samestroke app to arrange and edit them, or in anything else that
+reads those formats.
 
 ## Install
 
@@ -102,8 +103,8 @@ diagrams:
 
 Good to know:
 
-- Name files or directories. In a directory every PlantUML file is pushed, except in hidden
-  directories, `node_modules` and submodules. Symbolic links are left out too, unless you name them.
+- Name files or directories. In a directory every PlantUML and `.dbml` file is pushed, except in
+  hidden directories, `node_modules` and submodules. Symbolic links are left out too, unless you name them.
 - The first push adds the diagram, in a folder named after the repository. It counts as one of the
   diagrams of your plan. Rename or move it there as you like: later pushes still find it, by the
   repository and the path of the file. A file that you move or rename in the repository becomes
