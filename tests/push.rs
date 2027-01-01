@@ -402,7 +402,7 @@ fn says_what_is_missing_before_it_sends_anything() {
         (
             &["a.puml"][..],
             &[("SAMESTROKE_TOKEN", " ")][..],
-            "set SAMESTROKE_TOKEN to an access token",
+            "set SAMESTROKE_TOKEN to an access token: make one at https://app.samestroke.com, in the settings, under Access tokens",
         ),
         (&[], token, "no path given"),
         (&["a.puml", "--tag"], token, "--tag needs a value"),

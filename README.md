@@ -56,8 +56,9 @@ Java is the only language so far.
 The file in your repository stays the original. Its copy in the app is read only, to look at,
 compare and share; change the file and push again to update it.
 
-1. In the [Samestroke app](https://app.samestroke.com), sign in and choose **Access tokens…** from
-   the account menu. Make a token and copy it.
+1. In the [Samestroke app](https://app.samestroke.com), sign in, choose **Settings** from
+   the account menu and open **Access tokens**. Make a token and copy it. If you let it expire,
+   replace it in your secrets before that day.
 2. In your repository on GitHub, open **Settings → Secrets and variables → Actions** and add it as a
    secret named `SAMESTROKE_TOKEN`.
 3. Add `.github/workflows/diagrams.yml`, with the directory of your diagrams instead of `docs` and

@@ -42,7 +42,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     }
     // Never an option: other programs can read those, and logs keep them.
     let token = variable("SAMESTROKE_TOKEN").ok_or_else(|| {
-        format!("set SAMESTROKE_TOKEN to an access token: make one at {APP}, from the account menu")
+        format!("set SAMESTROKE_TOKEN to an access token: make one at {APP}, in the settings, under Access tokens")
     })?;
 
     let api = Api::of_app()?;

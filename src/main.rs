@@ -18,7 +18,7 @@ import scans source files (Java) under each path and writes a PlantUML class dia
       --tests          include test sources (src/test), skipped by default
 
 push sends diagram files, or those under a directory, to your library in the Samestroke app, with
-the access token in SAMESTROKE_TOKEN. Make one there, from the account menu.
+the access token in SAMESTROKE_TOKEN. Make one there, in the settings.
 
       --tag <tag>          also release the diagrams as this version
       --repository <name>  the repository they come from, such as acme/shop, instead of the one that
